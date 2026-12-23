@@ -13,6 +13,9 @@
 #define WEATHER_LATITUDE "50.45"
 #define WEATHER_LONGITUDE "30.52"
 #endif
+#ifndef ALERTS_REGION_UID
+#define ALERTS_REGION_UID "31"
+#endif
 
 TFT_eSPI tft;
 WiFiUDP udp;
@@ -25,6 +28,10 @@ static const uint16_t kGaugeSweep = 270;
 static const uint32_t kPcTimeoutMs = 5000;
 static const uint32_t kBootTimeoutMs = 20000;
 static const uint32_t kMessageMs = 1800;
+static const uint32_t kAlertMessageMs = 10000;
+// alerts.in.ua allows 8-10 requests a minute per IP; this is 3.
+static const uint32_t kAlertIntervalMs = 20000;
+static const uint32_t kAlertStaleMs = 3UL * 60UL * 1000UL;
 static const uint32_t kWeatherIntervalMs = 15UL * 60UL * 1000UL;
 static const uint32_t kWeatherRetryMs = 60UL * 1000UL;
 static const uint16_t kUdpPort = 4210;
@@ -47,7 +54,8 @@ static const uint16_t kYellow = 0xFE8E;
 enum Screen : uint8_t
 {
   kHome,
-  kPc
+  kPc,
+  kLimits
 };
 enum Icon : uint8_t
 {
@@ -59,11 +67,22 @@ enum Icon : uint8_t
   kSnow,
   kStorm
 };
+// Air raid status of the configured location, in rising order of severity.
+enum Alert : int8_t
+{
+  kAlertUnknown = -1,
+  kAlertNone,
+  kAlertYellow,
+  kAlertPartial,
+  kAlertRed
+};
 
 struct PcStats
 {
-  int cpu = -1;
+  int cpu = -1, ram = -1, gpu = -1, gpuTemp = -1;
   String down, up;
+  // Claude plan limits: percent used and minutes until reset, -1 when unknown.
+  int session = -1, sessionReset = -1, week = -1, weekReset = -1, model = -1, modelReset = -1;
 };
 
 struct Weather
@@ -92,10 +111,9 @@ static uint32_t messageUntilMs = 0;
 static uint32_t weatherOkMs = 0;
 static uint32_t weatherTryMs = 0;
 static String line;
-static const uint8_t kHistorySize = 24;
-static uint8_t cpuHistory[kHistorySize];
-static uint8_t cpuHistoryCount = 0;
-static bool historyDirty = false;
+// Written by the alerts task on the other core, read by the main loop.
+static volatile int8_t alertFetched = kAlertUnknown;
+static Alert alert = kAlertUnknown;
 
 static bool pcConnected() { return lastPcMs != 0 && millis() - lastPcMs < kPcTimeoutMs; }
 
@@ -319,6 +337,93 @@ static void pollWeather()
   }
 }
 
+// ---------- air raid alerts ----------
+
+static uint16_t alertColor()
+{
+  return alert == kAlertRed ? kRed : alert > kAlertNone ? kOrange : kYellow;
+}
+
+static const char *alertText()
+{
+  switch (alert)
+  {
+  case kAlertRed:
+    return "ТРИВОГА";
+  case kAlertPartial:
+    return "ЧАСТКОВА ТРИВОГА";
+  case kAlertYellow:
+    return "ЗАГРОЗА";
+  default:
+    return nullptr;
+  }
+}
+
+#ifdef ALERTS_TOKEN
+// Runs on its own task so the TLS request never stalls the clock or the PC gauges.
+static void alertTask(void *)
+{
+  uint32_t okMs = 0;
+  for (;;)
+  {
+    if (WiFi.status() == WL_CONNECTED)
+    {
+      WiFiClientSecure client;
+      client.setInsecure();
+      HTTPClient http;
+      http.setTimeout(6000);
+      int status = -1;
+      String body;
+      if (http.begin(client, "https://api.alerts.in.ua/v2/iot/active_air_raid_alerts/" ALERTS_REGION_UID ".json"))
+      {
+        http.addHeader("Authorization", "Bearer " ALERTS_TOKEN);
+        status = http.GET();
+        if (status == 200)
+          body = http.getString();
+        http.end();
+      }
+      body.trim();
+      // The response is a one-letter JSON string such as "R".
+      int8_t parsed = kAlertUnknown;
+      if (body.length() == 3 && body[0] == '"')
+      {
+        switch (body[1])
+        {
+        case 'N':
+          parsed = kAlertNone;
+          break;
+        case 'Y':
+          parsed = kAlertYellow;
+          break;
+        case 'P':
+          parsed = kAlertPartial;
+          break;
+        case 'R':
+        case 'A':
+          parsed = kAlertRed;
+          break;
+        }
+      }
+      if (parsed != kAlertUnknown)
+      {
+        alertFetched = parsed;
+        okMs = millis() | 1;
+      }
+      else
+      {
+        Serial.printf("Alerts request failed, HTTP %d\n", status);
+      }
+    }
+    if (okMs != 0 && millis() - okMs > kAlertStaleMs)
+    {
+      alertFetched = kAlertUnknown;
+      okMs = 0;
+    }
+    vTaskDelay(pdMS_TO_TICKS(kAlertIntervalMs));
+  }
+}
+#endif
+
 // ---------- screens ----------
 
 static void drawHomeScreen()
@@ -339,7 +444,7 @@ static void drawHomeScreen()
     tft.fillRoundRect(kC - 28, 122, 56, 2, 1, kTick);
   }
   if (clockState.valid && sec > 0 && (forceRedraw || sec != shownSec))
-    drawArcWrapped(119, 114, kC, 180, 180 + sec * 6, kYellow, false);
+    drawArcWrapped(119, 114, kC, 180, 180 + sec * 6, alertColor(), false);
   shownSec = sec;
   if (forceRedraw || clockState.dateText != shownDate)
   {
@@ -367,15 +472,20 @@ static void drawHomeScreen()
       tft.drawString(number, x + 56, 152, 4);
       tft.drawCircle(x + 56 + numberWidth + 5, 144, 3, TFT_WHITE);
       tft.drawCircle(x + 56 + numberWidth + 5, 144, 2, TFT_WHITE);
-      drawText(weatherText(weather.code), kC, 186, kFontSmall, kGrey, 0);
     }
+    // An active alert takes the place of the weather description.
+    if (alertText())
+      drawText(alertText(), kC, 186, kFontSmall, alertColor(), 0);
+    else if (weather.valid)
+      drawText(weatherText(weather.code), kC, 186, kFontSmall, kGrey, 0);
     homeDirty = false;
   }
 }
 
 static void drawSpeed(const String &text, int16_t y, uint16_t color, bool down)
 {
-  tft.fillRect(kC - 70, y - 10, 140, 20, kBg);
+  // Narrow enough to stay clear of the gauge ring ends on both sides.
+  tft.fillRect(kC - 56, y - 10, 112, 20, kBg);
   tft.loadFont(kFontSmall);
   int16_t width = tft.textWidth(text) + 16;
   int16_t x = kC - width / 2;
@@ -390,55 +500,126 @@ static void drawSpeed(const String &text, int16_t y, uint16_t color, bool down)
   tft.unloadFont();
 }
 
-static void drawCpuHistory()
+// One ring plus a "LABEL  42 %" row; rings run outside-in in the same order as the rows top-down.
+static void drawStat(const char *label, int value, int16_t radius, int16_t y)
 {
-  static const int16_t kBarWidth = 4, kPitch = 5, kHeight = 24, kBase = 146;
-  int16_t left = kC - kHistorySize * kPitch / 2;
-  tft.fillRect(left, kBase - kHeight, kHistorySize * kPitch, kHeight + 1, kBg);
-  for (uint8_t i = 0; i < kHistorySize; i++)
-  {
-    int16_t x = left + i * kPitch;
-    int8_t sample = i - (kHistorySize - cpuHistoryCount);
-    if (sample < 0)
-    {
-      tft.fillRect(x, kBase - 1, kBarWidth, 2, kTrack);
-      continue;
-    }
-    int16_t h = max(2, cpuHistory[sample] * kHeight / 100);
-    tft.fillRect(x, kBase + 1 - h, kBarWidth, h, loadColor(cpuHistory[sample]));
-  }
+  drawGauge(radius, 8, max(value, 0), loadColor(value));
+  tft.fillRect(kC - 62, y - 14, 124, 28, kBg);
+  tft.setTextPadding(0);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(kGrey, kBg);
+  tft.drawString(label, kC - 60, y + 2, 2);
+  tft.setTextDatum(MR_DATUM);
+  tft.drawString("%", kC + 60, y + 2, 2);
+  tft.setTextColor(TFT_WHITE, kBg);
+  tft.drawString(value < 0 ? String("--") : String(value), kC + 44, y, 4);
+}
+
+static void drawGpuTemp()
+{
+  static const int16_t kY = 160;
+  tft.fillRect(kC - 50, kY - 9, 100, 18, kBg);
+  if (pc.gpuTemp < 0)
+    return;
+  uint16_t color = pc.gpuTemp >= 80 ? kRed : pc.gpuTemp >= 70 ? kOrange : kGrey;
+  String text = String("GPU ") + pc.gpuTemp;
+  int16_t width = tft.textWidth(text, 2);
+  int16_t x = kC - (width + 7 + tft.textWidth("C", 2)) / 2;
+  tft.setTextPadding(0);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(color, kBg);
+  tft.drawString(text, x, kY, 2);
+  tft.drawCircle(x + width + 3, kY - 5, 2, color);
+  tft.drawString("C", x + width + 7, kY, 2);
 }
 
 static void drawPcScreen()
 {
-  static int shownCpu = -2;
+  static int shownCpu = -2, shownGpu = -2, shownRam = -2, shownTemp = -2;
   static String shownDown, shownUp;
-  if (forceRedraw)
-    drawNumber("CPU", kC, 40, 4, kGrey, 0);
   if (forceRedraw || pc.cpu != shownCpu)
   {
-    drawGauge(119, 10, max(pc.cpu, 0), loadColor(pc.cpu));
-    String number = pc.cpu < 0 ? String("--") : String(pc.cpu);
-    tft.fillRect(kC - 90, 58, 180, 50, kBg);
-    drawNumber(number, kC - 8, 82, 6, TFT_WHITE, 0);
-    drawNumber("%", kC + tft.textWidth(number, 6) / 2 + 8, 92, 4, kGrey, 0);
+    drawStat("CPU", pc.cpu, 119, 74);
     shownCpu = pc.cpu;
   }
-  if (forceRedraw || historyDirty)
+  if (forceRedraw || pc.gpu != shownGpu)
   {
-    drawCpuHistory();
-    historyDirty = false;
+    drawStat("GPU", pc.gpu, 108, 104);
+    shownGpu = pc.gpu;
+  }
+  if (forceRedraw || pc.ram != shownRam)
+  {
+    drawStat("RAM", pc.ram, 97, 134);
+    shownRam = pc.ram;
+  }
+  if (forceRedraw || pc.gpuTemp != shownTemp)
+  {
+    drawGpuTemp();
+    shownTemp = pc.gpuTemp;
   }
   if (forceRedraw || pc.down != shownDown)
   {
-    drawSpeed(pc.down, 166, kGreen, true);
+    drawSpeed(pc.down, 194, kGreen, true);
     shownDown = pc.down;
   }
   if (forceRedraw || pc.up != shownUp)
   {
-    drawSpeed(pc.up, 188, kCyan, false);
+    drawSpeed(pc.up, 214, kCyan, false);
     shownUp = pc.up;
   }
+}
+
+static String resetText(int minutes)
+{
+  if (minutes < 60)
+    return String(minutes) + "хв";
+  if (minutes < 1440)
+    return String(minutes / 60) + "г " + minutes % 60 + "хв";
+  return String(minutes / 1440) + "д " + minutes % 1440 / 60 + "г";
+}
+
+static void drawLimit(const char *label, int value, int16_t radius, int16_t y)
+{
+  drawGauge(radius, 8, max(value, 0), loadColor(value));
+  tft.fillRect(kC - 62, y - 14, 124, 28, kBg);
+  tft.setTextPadding(0);
+  tft.loadFont(kFontSmall);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(kGrey, kBg);
+  tft.drawString(label, kC - 60, y + 1);
+  tft.unloadFont();
+  tft.setTextDatum(MR_DATUM);
+  tft.drawString("%", kC + 60, y + 2, 2);
+  tft.setTextColor(TFT_WHITE, kBg);
+  tft.drawString(value < 0 ? String("--") : String(value), kC + 44, y, 4);
+}
+
+static void drawReset(const char *label, int minutes, int16_t y, int16_t halfWidth)
+{
+  tft.fillRect(kC - halfWidth, y - 10, halfWidth * 2, 20, kBg);
+  if (minutes >= 0)
+    drawText(String(label) + " " + resetText(minutes), kC, y, kFontSmall, kGrey, 0);
+}
+
+// Claude plan limits: rings outside-in and rows top-down are 5-hour, weekly, weekly Fable.
+static void drawLimitsScreen()
+{
+  static PcStats shown;
+  if (forceRedraw || pc.session != shown.session)
+    drawLimit("5 ГОД", pc.session, 119, 74);
+  if (forceRedraw || pc.week != shown.week)
+    drawLimit("ТИЖД", pc.week, 108, 104);
+  if (forceRedraw || pc.model != shown.model)
+    drawLimit("FABLE", pc.model, 97, 134);
+  if (forceRedraw || pc.sessionReset != shown.sessionReset)
+    drawReset("сесія:", pc.sessionReset, 162, 68);
+  if (forceRedraw || pc.weekReset != shown.weekReset || pc.modelReset != shown.modelReset)
+  {
+    drawReset("тижд:", pc.weekReset, 198, 64);
+    // The Fable limit normally resets together with the weekly one; show it only when it differs.
+    drawReset("Fable", abs(pc.modelReset - pc.weekReset) > 1 ? pc.modelReset : -1, 218, 52);
+  }
+  shown = pc;
 }
 
 static void render()
@@ -449,8 +630,10 @@ static void render()
     tft.fillScreen(kBg);
   if (screen == kHome)
     drawHomeScreen();
-  else
+  else if (screen == kPc)
     drawPcScreen();
+  else
+    drawLimitsScreen();
   forceRedraw = false;
 }
 
@@ -476,6 +659,47 @@ static void showNoConnection()
   screen = kHome;
 }
 
+// Full-screen notice for the start of a red alert and for the all-clear, shown over any screen.
+static void showAlertMessage(bool alarm)
+{
+  uint16_t color = alarm ? kRed : kGreen;
+  tft.fillScreen(kBg);
+  drawArcWrapped(119, 110, kC, 0, 360, color, false);
+  if (alarm)
+  {
+    tft.fillTriangle(kC, 42, kC - 38, 106, kC + 38, 106, color);
+    tft.fillRoundRect(kC - 3, 64, 6, 22, 3, kBg);
+    tft.fillCircle(kC, 95, 4, kBg);
+  }
+  else
+  {
+    for (int8_t d = -3; d <= 3; d++)
+    {
+      tft.drawLine(kC - 26, 76 + d, kC - 8, 94 + d, color);
+      tft.drawLine(kC - 8, 94 + d, kC + 26, 60 + d, color);
+    }
+  }
+  drawText(alarm ? "ПОВІТРЯНА" : "ВІДБІЙ", kC, 138, kFontTitle, TFT_WHITE, 0);
+  drawText(alarm ? "ТРИВОГА" : "ТРИВОГИ", kC, 166, kFontTitle, color, 0);
+  messageUntilMs = (millis() + kAlertMessageMs) | 1;
+}
+
+static void pollAlerts()
+{
+  Alert next = (Alert)alertFetched;
+  if (next == alert)
+    return;
+  Alert previous = alert;
+  alert = next;
+  Serial.printf("Alert status %d -> %d\n", previous, next);
+  if (next == kAlertRed)
+    showAlertMessage(true);
+  else if (next == kAlertNone && previous > kAlertNone)
+    showAlertMessage(false);
+  else if (messageUntilMs == 0 && screen == kHome)
+    showScreen(kHome);
+}
+
 // ---------- inputs ----------
 
 // Line format: key=value;key=value
@@ -493,24 +717,38 @@ static void handleLine(const String &text)
       String key = text.substring(start, eq);
       String value = text.substring(eq + 1, end);
       if (key == "cpu")
-      {
         pc.cpu = value.toInt();
-        if (cpuHistoryCount == kHistorySize)
-          memmove(cpuHistory, cpuHistory + 1, kHistorySize - 1);
-        else
-          cpuHistoryCount++;
-        cpuHistory[cpuHistoryCount - 1] = constrain(pc.cpu, 0, 100);
-        historyDirty = true;
-      }
+      else if (key == "ram")
+        pc.ram = value.toInt();
+      else if (key == "gpu")
+        pc.gpu = value.toInt();
+      else if (key == "gput")
+        pc.gpuTemp = value.toInt();
       else if (key == "down")
         pc.down = value;
       else if (key == "up")
         pc.up = value;
+      else if (key == "l5")
+        pc.session = value.toInt();
+      else if (key == "l5r")
+        pc.sessionReset = value.toInt();
+      else if (key == "lw")
+        pc.week = value.toInt();
+      else if (key == "lwr")
+        pc.weekReset = value.toInt();
+      else if (key == "lf")
+        pc.model = value.toInt();
+      else if (key == "lfr")
+        pc.modelReset = value.toInt();
     }
     start = end + 1;
   }
+  bool wasConnected = pcConnected();
   lastPcMs = millis() | 1;
-  if (screen == kPc)
+  // The PC coming online switches to the PC screen by itself; the button still toggles it.
+  if (!wasConnected && messageUntilMs == 0)
+    showScreen(kPc);
+  else if (screen != kHome)
     render();
 }
 
@@ -599,13 +837,10 @@ static void pollButton()
     booting = false;
     showScreen(kHome);
   }
-  else if (screen == kPc)
-  {
-    showScreen(kHome);
-  }
   else if (pcConnected())
   {
-    showScreen(kPc);
+    // With the PC online the button flips between its two screens: telemetry and Claude limits.
+    showScreen(screen == kPc ? kLimits : kPc);
   }
   else
   {
@@ -618,10 +853,14 @@ static void pollMessage()
   if (messageUntilMs != 0 && (int32_t)(millis() - messageUntilMs) >= 0)
   {
     messageUntilMs = 0;
+    showScreen(pcConnected() ? kPc : kHome);
+  }
+  // The PC going offline (powered down or unplugged) falls back to the clock.
+  if (messageUntilMs == 0 && screen != kHome && !pcConnected())
+  {
+    pc = PcStats();
     showScreen(kHome);
   }
-  if (messageUntilMs == 0 && screen == kPc && !pcConnected())
-    showNoConnection();
 }
 
 // Boot screen: spinner until the clock is synced and the first weather report is loaded.
@@ -670,6 +909,9 @@ void setup()
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   WiFi.setSleep(false);
   configTzTime(kTimezone, "pool.ntp.org", "time.google.com");
+#ifdef ALERTS_TOKEN
+  xTaskCreatePinnedToCore(alertTask, "alerts", 12288, nullptr, 1, nullptr, 0);
+#endif
 }
 
 void loop()
@@ -685,6 +927,7 @@ void loop()
   pollMessage();
   pollClock();
   pollWeather();
+  pollAlerts();
   if (screen == kHome && homeDirty)
     render();
 }
