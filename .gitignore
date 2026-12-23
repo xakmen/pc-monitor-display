@@ -1,0 +1,7 @@
+# Wi-Fi credentials: copy wifi_config.example.h to wifi_config.h and fill it in
+firmware/src/wifi_config.h
+
+# Python
+__pycache__/
+*.pyc
+.venv/
