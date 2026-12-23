@@ -6,6 +6,7 @@
 #include <WiFiUdp.h>
 #include <time.h>
 
+#include "fonts_limits.h"
 #include "fonts_uk.h"
 #include "wifi_config.h"
 
@@ -50,6 +51,8 @@ static const uint16_t kOrange = 0xFD05;
 static const uint16_t kRed = 0xF22E;
 static const uint16_t kCyan = 0x3DFF;
 static const uint16_t kYellow = 0xFE8E;
+static const uint16_t kViolet = 0xB3FF;
+static const uint16_t kClay = 0xDBAA;
 
 enum Screen : uint8_t
 {
@@ -115,7 +118,15 @@ static String line;
 static volatile int8_t alertFetched = kAlertUnknown;
 static Alert alert = kAlertUnknown;
 
-static bool pcConnected() { return lastPcMs != 0 && millis() - lastPcMs < kPcTimeoutMs; }
+// Milliseconds since a timestamp taken as `millis() | 1` (0 means "never"). Such a timestamp can lie
+// 1 ms in the future, where a plain unsigned subtraction wraps to ~49 days; treat that as zero.
+static uint32_t since(uint32_t mark)
+{
+  int32_t elapsed = millis() - mark;
+  return elapsed < 0 ? 0 : elapsed;
+}
+
+static bool pcConnected() { return lastPcMs != 0 && since(lastPcMs) < kPcTimeoutMs; }
 
 static uint16_t loadColor(int pct)
 {
@@ -325,11 +336,10 @@ static void pollWeather()
 {
   if (WiFi.status() != WL_CONNECTED)
     return;
-  uint32_t now = millis();
-  bool due = weatherOkMs == 0 || now - weatherOkMs > kWeatherIntervalMs;
-  if (!due || (weatherTryMs != 0 && now - weatherTryMs < kWeatherRetryMs))
+  bool due = weatherOkMs == 0 || since(weatherOkMs) > kWeatherIntervalMs;
+  if (!due || (weatherTryMs != 0 && since(weatherTryMs) < kWeatherRetryMs))
     return;
-  weatherTryMs = now | 1;
+  weatherTryMs = millis() | 1;
   if (fetchWeather())
   {
     weatherOkMs = millis() | 1;
@@ -414,7 +424,7 @@ static void alertTask(void *)
         Serial.printf("Alerts request failed, HTTP %d\n", status);
       }
     }
-    if (okMs != 0 && millis() - okMs > kAlertStaleMs)
+    if (okMs != 0 && since(okMs) > kAlertStaleMs)
     {
       alertFetched = kAlertUnknown;
       okMs = 0;
@@ -500,15 +510,50 @@ static void drawSpeed(const String &text, int16_t y, uint16_t color, bool down)
   tft.unloadFont();
 }
 
-// One ring plus a "LABEL  42 %" row; rings run outside-in in the same order as the rows top-down.
-static void drawStat(const char *label, int value, int16_t radius, int16_t y)
+// 14 px row icons, centred on (x, y).
+static void drawCpuIcon(int16_t x, int16_t y, uint16_t color)
 {
-  drawGauge(radius, 8, max(value, 0), loadColor(value));
-  tft.fillRect(kC - 62, y - 14, 124, 28, kBg);
+  tft.drawRect(x - 5, y - 5, 10, 10, color);
+  tft.fillRect(x - 2, y - 2, 4, 4, color);
+  for (int8_t i = -3; i <= 3; i += 3)
+  {
+    tft.drawFastVLine(x + i, y - 7, 2, color);
+    tft.drawFastVLine(x + i, y + 5, 2, color);
+    tft.drawFastHLine(x - 7, y + i, 2, color);
+    tft.drawFastHLine(x + 5, y + i, 2, color);
+  }
+}
+
+static void drawGpuIcon(int16_t x, int16_t y, uint16_t color)
+{
+  tft.drawRect(x - 6, y - 5, 13, 9, color);
+  tft.drawFastVLine(x - 7, y - 6, 12, color);
+  tft.drawCircle(x - 2, y - 1, 2, color);
+  tft.drawCircle(x + 3, y - 1, 2, color);
+  tft.fillRect(x - 4, y + 4, 6, 2, color);
+}
+
+static void drawRamIcon(int16_t x, int16_t y, uint16_t color)
+{
+  tft.drawRect(x - 7, y - 4, 14, 7, color);
+  for (int8_t i = -5; i <= 3; i += 4)
+    tft.fillRect(x + i, y - 2, 2, 3, color);
+  for (int8_t i = -6; i <= 6; i += 2)
+    tft.drawFastVLine(x + i, y + 3, 2, color);
+}
+
+// One ring plus an "icon LABEL  42 %" row; rings run outside-in in the same order as the rows
+// top-down. Each stat has its own colour, shared by ring and icon, and turns red under heavy load.
+static void drawStat(void (*icon)(int16_t, int16_t, uint16_t), const char *label, int value, uint16_t base, int16_t radius, int16_t y)
+{
+  uint16_t color = value >= 85 ? kRed : base;
+  drawGauge(radius, 8, max(value, 0), color);
+  tft.fillRect(kC - 64, y - 14, 126, 28, kBg);
+  icon(kC - 55, y + 1, color);
   tft.setTextPadding(0);
   tft.setTextDatum(ML_DATUM);
   tft.setTextColor(kGrey, kBg);
-  tft.drawString(label, kC - 60, y + 2, 2);
+  tft.drawString(label, kC - 43, y + 2, 2);
   tft.setTextDatum(MR_DATUM);
   tft.drawString("%", kC + 60, y + 2, 2);
   tft.setTextColor(TFT_WHITE, kBg);
@@ -537,19 +582,26 @@ static void drawPcScreen()
 {
   static int shownCpu = -2, shownGpu = -2, shownRam = -2, shownTemp = -2;
   static String shownDown, shownUp;
+  if (forceRedraw)
+  {
+    // Small monitor mark at the top tells this screen apart from the limits one.
+    tft.drawRoundRect(kC - 9, 41, 18, 12, 2, kGrey);
+    tft.fillRect(kC - 1, 53, 2, 3, kGrey);
+    tft.drawFastHLine(kC - 5, 56, 10, kGrey);
+  }
   if (forceRedraw || pc.cpu != shownCpu)
   {
-    drawStat("CPU", pc.cpu, 119, 74);
+    drawStat(drawCpuIcon, "CPU", pc.cpu, kCyan, 119, 74);
     shownCpu = pc.cpu;
   }
   if (forceRedraw || pc.gpu != shownGpu)
   {
-    drawStat("GPU", pc.gpu, 108, 104);
+    drawStat(drawGpuIcon, "GPU", pc.gpu, kGreen, 108, 104);
     shownGpu = pc.gpu;
   }
   if (forceRedraw || pc.ram != shownRam)
   {
-    drawStat("RAM", pc.ram, 97, 134);
+    drawStat(drawRamIcon, "RAM", pc.ram, kViolet, 97, 134);
     shownRam = pc.ram;
   }
   if (forceRedraw || pc.gpuTemp != shownTemp)
@@ -578,47 +630,78 @@ static String resetText(int minutes)
   return String(minutes / 1440) + "д " + minutes % 1440 / 60 + "г";
 }
 
-static void drawLimit(const char *label, int value, int16_t radius, int16_t y)
+// Claude-style spark: twelve uneven rays.
+static void drawSpark(int16_t x, int16_t y)
 {
-  drawGauge(radius, 8, max(value, 0), loadColor(value));
-  tft.fillRect(kC - 62, y - 14, 124, 28, kBg);
+  static const float kRays[] = {9, 6.5, 8.5, 6, 9, 7, 8.5, 6, 9, 6.5, 8, 7};
+  for (uint8_t i = 0; i < 12; i++)
+  {
+    float a = (i * 30 + 8) * DEG_TO_RAD;
+    tft.drawWideLine(x + sinf(a) * 2.2f, y - cosf(a) * 2.2f, x + sinf(a) * kRays[i], y - cosf(a) * kRays[i], 2.4f, kClay, kBg);
+  }
+}
+
+static void drawLabel(const String &text, int16_t x, int16_t y, const uint8_t *font, uint16_t color, uint8_t datum = MC_DATUM)
+{
+  tft.loadFont(font);
+  tft.setTextDatum(datum);
+  tft.setTextColor(color, kBg);
   tft.setTextPadding(0);
-  tft.loadFont(kFontSmall);
-  tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(kGrey, kBg);
-  tft.drawString(label, kC - 60, y + 1);
+  tft.drawString(text, x, y);
   tft.unloadFont();
-  tft.setTextDatum(MR_DATUM);
-  tft.drawString("%", kC + 60, y + 2, 2);
-  tft.setTextColor(TFT_WHITE, kBg);
-  tft.drawString(value < 0 ? String("--") : String(value), kC + 44, y, 4);
 }
 
-static void drawReset(const char *label, int minutes, int16_t y, int16_t halfWidth)
+// A secondary limit: name, percent and a short bar, in a 46 px column starting at x.
+static void drawLimitColumn(int16_t x, const char *label, int value)
 {
-  tft.fillRect(kC - halfWidth, y - 10, halfWidth * 2, 20, kBg);
-  if (minutes >= 0)
-    drawText(String(label) + " " + resetText(minutes), kC, y, kFontSmall, kGrey, 0);
+  static const int16_t kWidth = 46, kHeight = 5;
+  tft.fillRect(x - 2, 147, kWidth + 6, 46, kBg);
+  drawLabel(label, x, 156, kFontLabel, kGrey, ML_DATUM);
+  drawLabel(value < 0 ? String("-") : String(value) + "%", x, 174, kFontValue, TFT_WHITE, ML_DATUM);
+  tft.fillRoundRect(x, 186, kWidth, kHeight, 2, kTrack);
+  int16_t width = kWidth * constrain(value, 0, 100) / 100;
+  if (width >= kHeight)
+    tft.fillRoundRect(x, 186, width, kHeight, 2, loadColor(value));
 }
 
-// Claude plan limits: rings outside-in and rows top-down are 5-hour, weekly, weekly Fable.
+static void drawResetLine(const char *label, int minutes, int16_t y, int16_t halfWidth)
+{
+  tft.fillRect(kC - halfWidth, y - 9, halfWidth * 2, 18, kBg);
+  if (minutes >= 0)
+    drawLabel(String(label) + resetText(minutes), kC, y, kFontLabel, kGrey);
+}
+
+// Claude plan limits. The weekly Fable limit is the main one: the ring and the big number.
+// The 5-hour session and the weekly all-models limit sit below as a pair of small bars.
 static void drawLimitsScreen()
 {
   static PcStats shown;
-  if (forceRedraw || pc.session != shown.session)
-    drawLimit("5 ГОД", pc.session, 119, 74);
-  if (forceRedraw || pc.week != shown.week)
-    drawLimit("ТИЖД", pc.week, 108, 104);
-  if (forceRedraw || pc.model != shown.model)
-    drawLimit("FABLE", pc.model, 97, 134);
-  if (forceRedraw || pc.sessionReset != shown.sessionReset)
-    drawReset("сесія:", pc.sessionReset, 162, 68);
-  if (forceRedraw || pc.weekReset != shown.weekReset || pc.modelReset != shown.modelReset)
+  if (forceRedraw)
   {
-    drawReset("тижд:", pc.weekReset, 198, 64);
-    // The Fable limit normally resets together with the weekly one; show it only when it differs.
-    drawReset("Fable", abs(pc.modelReset - pc.weekReset) > 1 ? pc.modelReset : -1, 218, 52);
+    drawSpark(kC - 24, 46);
+    drawLabel("Fable", kC - 10, 47, kFontLabel, kCloud, ML_DATUM);
   }
+  if (forceRedraw || pc.model != shown.model)
+  {
+    drawGauge(119, 11, max(pc.model, 0), loadColor(pc.model));
+    tft.fillRect(kC - 80, 62, 160, 54, kBg);
+    String number = pc.model < 0 ? String("-") : String(pc.model);
+    tft.loadFont(kFontBig);
+    int16_t numberWidth = tft.textWidth(number);
+    tft.unloadFont();
+    // Number and its smaller percent sign are centred together.
+    int16_t x = kC - (numberWidth + 4 + 16) / 2;
+    drawLabel(number, x, 90, kFontBig, TFT_WHITE, ML_DATUM);
+    drawLabel("%", x + numberWidth + 4, 100, kFontValue, kGrey, ML_DATUM);
+  }
+  if (forceRedraw || pc.modelReset != shown.modelReset)
+    drawResetLine("тиждень · ще ", pc.modelReset, 128, 86);
+  if (forceRedraw || pc.session != shown.session)
+    drawLimitColumn(kC - 54, "Сесія", pc.session);
+  if (forceRedraw || pc.week != shown.week)
+    drawLimitColumn(kC + 8, "Тиждень", pc.week);
+  if (forceRedraw || pc.sessionReset != shown.sessionReset)
+    drawResetLine("сесія · ", pc.sessionReset, 214, 60);
   shown = pc;
 }
 
@@ -876,7 +959,17 @@ static void pollBoot()
   if (ready || millis() > kBootTimeoutMs)
   {
     booting = false;
-    showScreen(kHome);
+    // PC data already waiting: skip drawing the clock, the first line switches to the PC screen.
+    // If it turns out to be noise, the next clock tick draws the home screen.
+    if (Serial.available())
+    {
+      screen = kHome;
+      forceRedraw = true;
+    }
+    else
+    {
+      showScreen(kHome);
+    }
     return;
   }
   if (millis() - frameMs < 33)
