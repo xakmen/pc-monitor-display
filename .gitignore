@@ -1,6 +1,19 @@
 # Wi-Fi credentials: copy wifi_config.example.h to wifi_config.h and fill it in
 firmware/src/wifi_config.h
 
+# Android app
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+# Release signing key: never commit, and keep a backup - without it updates cannot be installed
+android/release.keystore
+android/keystore.properties
+
+# Release build output
+dist/
+
 # Python
 __pycache__/
 *.pyc

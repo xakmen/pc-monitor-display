@@ -1,15 +1,30 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
+#include <NimBLEDevice.h>
+#include <Preferences.h>
 #include <TFT_eSPI.h>
+#include <Update.h>
+#include <WebServer.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <WiFiUdp.h>
+#include <mbedtls/sha256.h>
 #include <time.h>
 
 #include "fonts_limits.h"
 #include "fonts_uk.h"
-#include "wifi_config.h"
 
+// wifi_config.h only provides factory defaults; settings saved over Bluetooth take precedence.
+#if __has_include("wifi_config.h")
+#include "wifi_config.h"
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#define WIFI_PASSWORD ""
+#endif
+#ifndef ALERTS_TOKEN
+#define ALERTS_TOKEN ""
+#endif
 #ifndef WEATHER_LATITUDE
 #define WEATHER_LATITUDE "50.45"
 #define WEATHER_LONGITUDE "30.52"
@@ -17,6 +32,13 @@
 #ifndef ALERTS_REGION_UID
 #define ALERTS_REGION_UID "31"
 #endif
+
+// Set from the VERSION file by tools/version.py.
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION "dev"
+#endif
+// Firmware updates are only accepted from this project's GitHub releases.
+#define UPDATE_URL_PREFIX "https://github.com/xakmen/pc-monitor-display/releases/download/"
 
 TFT_eSPI tft;
 WiFiUDP udp;
@@ -36,23 +58,48 @@ static const uint32_t kAlertStaleMs = 3UL * 60UL * 1000UL;
 static const uint32_t kWeatherIntervalMs = 15UL * 60UL * 1000UL;
 static const uint32_t kWeatherRetryMs = 60UL * 1000UL;
 static const uint16_t kUdpPort = 4210;
+static const uint32_t kLongPressMs = 1500;
+// Bluetooth setup closes by itself after this long without a phone connected.
+static const uint32_t kConfigIdleMs = 5UL * 60UL * 1000UL;
 // POSIX TZ string for Kyiv (EET/EEST with automatic daylight saving).
-static const char *kTimezone = "EET-2EEST,M3.5.0/3,M10.5.0/4";
+static const char *kDefaultTimezone = "EET-2EEST,M3.5.0/3,M10.5.0/4";
+// Bluetooth setup service; the Android app (android/) uses the same UUIDs.
+static const char *kBleService = "7d2e0001-4c1a-4f6b-9b6e-5a3c8f1d2b90";
+static const char *kBleConfig = "7d2e0002-4c1a-4f6b-9b6e-5a3c8f1d2b90";
+static const char *kBleCommand = "7d2e0003-4c1a-4f6b-9b6e-5a3c8f1d2b90";
+static const char *kBleStatus = "7d2e0004-4c1a-4f6b-9b6e-5a3c8f1d2b90";
+static const char *kBleScan = "7d2e0005-4c1a-4f6b-9b6e-5a3c8f1d2b90";
 static const char *kDays[] = {"НД", "ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ"};
 static const char *kMonths[] = {"СІЧ", "ЛЮТ", "БЕР", "КВІ", "ТРА", "ЧЕР", "ЛИП", "СЕР", "ВЕР", "ЖОВ", "ЛИС", "ГРУ"};
 
 static const uint16_t kBg = TFT_BLACK;
-static const uint16_t kTrack = 0x2945;
-static const uint16_t kTick = 0x4A69;
-static const uint16_t kGrey = 0x8C92;
-static const uint16_t kCloud = 0xC638;
-static const uint16_t kGreen = 0x3E8F;
-static const uint16_t kOrange = 0xFD05;
-static const uint16_t kRed = 0xF22E;
-static const uint16_t kCyan = 0x3DFF;
-static const uint16_t kYellow = 0xFE8E;
-static const uint16_t kViolet = 0xB3FF;
-static const uint16_t kClay = 0xDBAA;
+// Drawing colours. The backlight is not wired to a GPIO, so brightness is done in software:
+// setPalette() scales every colour, which is why these are variables and not constants.
+static uint16_t kTrack, kTick, kGrey, kCloud, kGreen, kOrange, kRed, kCyan, kYellow, kViolet, kClay, kWhite;
+
+struct PaletteEntry
+{
+  uint16_t *slot;
+  uint16_t base;
+};
+static const PaletteEntry kPalette[] = {
+    {&kTrack, 0x2945}, {&kTick, 0x4A69}, {&kGrey, 0x8C92}, {&kCloud, 0xC638}, {&kGreen, 0x3E8F}, {&kOrange, 0xFD05},
+    {&kRed, 0xF22E}, {&kCyan, 0x3DFF}, {&kYellow, 0xFE8E}, {&kViolet, 0xB3FF}, {&kClay, 0xDBAA}, {&kWhite, 0xFFFF}};
+static int shownBrightness = -1;
+
+// Brightness in percent. Everything already on screen keeps its old colours until redrawn.
+static void setPalette(int percent)
+{
+  percent = constrain(percent, 5, 100);
+  for (const PaletteEntry &entry : kPalette)
+  {
+    uint16_t r = (entry.base >> 11) * percent / 100;
+    uint16_t g = ((entry.base >> 5) & 0x3F) * percent / 100;
+    uint16_t b = (entry.base & 0x1F) * percent / 100;
+    *entry.slot = r << 11 | g << 5 | b;
+  }
+  shownBrightness = percent;
+}
 
 enum Screen : uint8_t
 {
@@ -102,6 +149,24 @@ struct ClockState
   String timeText, dateText;
 };
 
+// User settings, kept in NVS and edited over Bluetooth.
+struct Settings
+{
+  String ssid, pass, alertsToken, alertsUid, lat, lon, tz;
+  // Display: brightness in percent, an optional dimmer level between two times of day (minutes
+  // since midnight), and how often the two PC screens swap by themselves (seconds, 0 = never).
+  int brightness = 100, nightBrightness = 20, nightFrom = 23 * 60, nightTo = 7 * 60, rotate = 0;
+  bool night = false;
+};
+
+static Settings cfg;
+static bool pendingWifiChange = false;
+// Secret shared with the phone app: handed over during Bluetooth setup, required by the HTTP API.
+static String deviceKey;
+static char deviceName[20];
+static bool configMode = false;
+// Guards the alert fields of cfg (read by the alerts task) and the strings handed over by the BLE task.
+static SemaphoreHandle_t lock;
 static PcStats pc;
 static Weather weather;
 static ClockState clockState;
@@ -111,11 +176,14 @@ static bool forceRedraw = true;
 static bool homeDirty = false;
 static uint32_t lastPcMs = 0;
 static uint32_t messageUntilMs = 0;
+static uint32_t screenSinceMs = 0;
 static uint32_t weatherOkMs = 0;
 static uint32_t weatherTryMs = 0;
 static String line;
 // Written by the alerts task on the other core, read by the main loop.
 static volatile int8_t alertFetched = kAlertUnknown;
+// A firmware update needs the RAM of the alerts TLS session: it asks the task to pause and waits.
+static volatile bool alertPaused = false, alertBusy = false;
 static Alert alert = kAlertUnknown;
 
 // Milliseconds since a timestamp taken as `millis() | 1` (0 means "never"). Such a timestamp can lie
@@ -285,7 +353,7 @@ static void drawWeatherIcon(Icon icon, int16_t x, int16_t y)
   case kSnow:
     drawCloudShape(x, y - 5, kCloud);
     for (int8_t i = -1; i <= 1; i++)
-      tft.fillCircle(x + i * 9, y + 11 + (i == 0 ? 4 : 0), 2, TFT_WHITE);
+      tft.fillCircle(x + i * 9, y + 11 + (i == 0 ? 4 : 0), 2, kWhite);
     break;
   case kStorm:
     drawCloudShape(x, y - 5, kGrey);
@@ -312,8 +380,8 @@ static bool fetchWeather()
   client.setInsecure();
   HTTPClient http;
   http.setTimeout(6000);
-  String url = String("https://api.open-meteo.com/v1/forecast?latitude=") + WEATHER_LATITUDE +
-               "&longitude=" + WEATHER_LONGITUDE + "&current=temperature_2m,weather_code";
+  String url = String("https://api.open-meteo.com/v1/forecast?latitude=") + cfg.lat +
+               "&longitude=" + cfg.lon + "&current=temperature_2m,weather_code";
   if (!http.begin(client, url))
     return false;
   int status = http.GET();
@@ -369,24 +437,40 @@ static const char *alertText()
   }
 }
 
-#ifdef ALERTS_TOKEN
 // Runs on its own task so the TLS request never stalls the clock or the PC gauges.
+// Without a token it idles and the status stays unknown.
 static void alertTask(void *)
 {
   uint32_t okMs = 0;
   for (;;)
   {
-    if (WiFi.status() == WL_CONNECTED)
+    char token[100], uid[8];
+    xSemaphoreTake(lock, portMAX_DELAY);
+    strlcpy(token, cfg.alertsToken.c_str(), sizeof(token));
+    strlcpy(uid, cfg.alertsUid.c_str(), sizeof(uid));
+    xSemaphoreGive(lock);
+    if (alertPaused)
     {
+      vTaskDelay(pdMS_TO_TICKS(500));
+      continue;
+    }
+    if (!token[0])
+    {
+      alertFetched = kAlertUnknown;
+      okMs = 0;
+    }
+    else if (WiFi.status() == WL_CONNECTED)
+    {
+      alertBusy = true;
       WiFiClientSecure client;
       client.setInsecure();
       HTTPClient http;
       http.setTimeout(6000);
       int status = -1;
       String body;
-      if (http.begin(client, "https://api.alerts.in.ua/v2/iot/active_air_raid_alerts/" ALERTS_REGION_UID ".json"))
+      if (http.begin(client, String("https://api.alerts.in.ua/v2/iot/active_air_raid_alerts/") + uid + ".json"))
       {
-        http.addHeader("Authorization", "Bearer " ALERTS_TOKEN);
+        http.addHeader("Authorization", String("Bearer ") + token);
         status = http.GET();
         if (status == 200)
           body = http.getString();
@@ -423,6 +507,7 @@ static void alertTask(void *)
       {
         Serial.printf("Alerts request failed, HTTP %d\n", status);
       }
+      alertBusy = false;
     }
     if (okMs != 0 && since(okMs) > kAlertStaleMs)
     {
@@ -432,7 +517,6 @@ static void alertTask(void *)
     vTaskDelay(pdMS_TO_TICKS(kAlertIntervalMs));
   }
 }
-#endif
 
 // ---------- screens ----------
 
@@ -463,7 +547,7 @@ static void drawHomeScreen()
   }
   if (forceRedraw || clockState.timeText != shownTime)
   {
-    drawNumber(clockState.valid ? clockState.timeText : String("--:--"), kC, 94, 6, TFT_WHITE, 170);
+    drawNumber(clockState.valid ? clockState.timeText : String("--:--"), kC, 94, 6, kWhite, 170);
     shownTime = clockState.timeText;
   }
   if (forceRedraw || homeDirty)
@@ -477,11 +561,11 @@ static void drawHomeScreen()
       int16_t x = kC - total / 2;
       drawWeatherIcon(weatherIcon(weather.code), x + 24, 150);
       tft.setTextDatum(ML_DATUM);
-      tft.setTextColor(TFT_WHITE, kBg);
+      tft.setTextColor(kWhite, kBg);
       tft.setTextPadding(0);
       tft.drawString(number, x + 56, 152, 4);
-      tft.drawCircle(x + 56 + numberWidth + 5, 144, 3, TFT_WHITE);
-      tft.drawCircle(x + 56 + numberWidth + 5, 144, 2, TFT_WHITE);
+      tft.drawCircle(x + 56 + numberWidth + 5, 144, 3, kWhite);
+      tft.drawCircle(x + 56 + numberWidth + 5, 144, 2, kWhite);
     }
     // An active alert takes the place of the weather description.
     if (alertText())
@@ -556,7 +640,7 @@ static void drawStat(void (*icon)(int16_t, int16_t, uint16_t), const char *label
   tft.drawString(label, kC - 43, y + 2, 2);
   tft.setTextDatum(MR_DATUM);
   tft.drawString("%", kC + 60, y + 2, 2);
-  tft.setTextColor(TFT_WHITE, kBg);
+  tft.setTextColor(kWhite, kBg);
   tft.drawString(value < 0 ? String("--") : String(value), kC + 44, y, 4);
 }
 
@@ -657,7 +741,7 @@ static void drawLimitColumn(int16_t x, const char *label, int value)
   static const int16_t kWidth = 46, kHeight = 5;
   tft.fillRect(x - 2, 147, kWidth + 6, 46, kBg);
   drawLabel(label, x, 156, kFontLabel, kGrey, ML_DATUM);
-  drawLabel(value < 0 ? String("-") : String(value) + "%", x, 174, kFontValue, TFT_WHITE, ML_DATUM);
+  drawLabel(value < 0 ? String("-") : String(value) + "%", x, 174, kFontValue, kWhite, ML_DATUM);
   tft.fillRoundRect(x, 186, kWidth, kHeight, 2, kTrack);
   int16_t width = kWidth * constrain(value, 0, 100) / 100;
   if (width >= kHeight)
@@ -691,7 +775,7 @@ static void drawLimitsScreen()
     tft.unloadFont();
     // Number and its smaller percent sign are centred together.
     int16_t x = kC - (numberWidth + 4 + 16) / 2;
-    drawLabel(number, x, 90, kFontBig, TFT_WHITE, ML_DATUM);
+    drawLabel(number, x, 90, kFontBig, kWhite, ML_DATUM);
     drawLabel("%", x + numberWidth + 4, 100, kFontValue, kGrey, ML_DATUM);
   }
   if (forceRedraw || pc.modelReset != shown.modelReset)
@@ -705,13 +789,18 @@ static void drawLimitsScreen()
   shown = pc;
 }
 
+static void drawConfigScreen();
+
 static void render()
 {
   if (booting || messageUntilMs != 0)
     return;
   if (forceRedraw)
     tft.fillScreen(kBg);
-  if (screen == kHome)
+  // Bluetooth setup covers whatever screen is current until it is closed.
+  if (configMode)
+    drawConfigScreen();
+  else if (screen == kHome)
     drawHomeScreen();
   else if (screen == kPc)
     drawPcScreen();
@@ -723,6 +812,7 @@ static void render()
 static void showScreen(Screen next)
 {
   screen = next;
+  screenSinceMs = millis() | 1;
   forceRedraw = true;
   render();
 }
@@ -762,7 +852,7 @@ static void showAlertMessage(bool alarm)
       tft.drawLine(kC - 8, 94 + d, kC + 26, 60 + d, color);
     }
   }
-  drawText(alarm ? "ПОВІТРЯНА" : "ВІДБІЙ", kC, 138, kFontTitle, TFT_WHITE, 0);
+  drawText(alarm ? "ПОВІТРЯНА" : "ВІДБІЙ", kC, 138, kFontTitle, kWhite, 0);
   drawText(alarm ? "ТРИВОГА" : "ТРИВОГИ", kC, 166, kFontTitle, color, 0);
   messageUntilMs = (millis() + kAlertMessageMs) | 1;
 }
@@ -781,6 +871,732 @@ static void pollAlerts()
     showAlertMessage(false);
   else if (messageUntilMs == 0 && screen == kHome)
     showScreen(kHome);
+}
+
+// ---------- settings ----------
+
+// Preferences logs an error for every missing key, so look before reading.
+static String storedString(Preferences &prefs, const char *key, const char *fallback)
+{
+  return prefs.isKey(key) ? prefs.getString(key, fallback) : String(fallback);
+}
+
+static void loadSettings()
+{
+  Preferences prefs;
+  prefs.begin("cfg", false);
+  cfg.ssid = storedString(prefs, "ssid", WIFI_SSID);
+  cfg.pass = storedString(prefs, "pass", WIFI_PASSWORD);
+  cfg.alertsToken = storedString(prefs, "atok", ALERTS_TOKEN);
+  cfg.alertsUid = storedString(prefs, "auid", ALERTS_REGION_UID);
+  cfg.lat = storedString(prefs, "lat", WEATHER_LATITUDE);
+  cfg.lon = storedString(prefs, "lon", WEATHER_LONGITUDE);
+  cfg.tz = storedString(prefs, "tz", kDefaultTimezone);
+  if (prefs.isKey("bri"))
+  {
+    cfg.brightness = prefs.getInt("bri", cfg.brightness);
+    cfg.night = prefs.getBool("night", cfg.night);
+    cfg.nightFrom = prefs.getInt("nfrom", cfg.nightFrom);
+    cfg.nightTo = prefs.getInt("nto", cfg.nightTo);
+    cfg.nightBrightness = prefs.getInt("nbri", cfg.nightBrightness);
+    cfg.rotate = prefs.getInt("rot", cfg.rotate);
+  }
+  // The key is made once and then never changes, so a phone that has it keeps working.
+  deviceKey = storedString(prefs, "key", "");
+  if (deviceKey.length() != 32)
+  {
+    deviceKey = "";
+    for (int i = 0; i < 4; i++)
+    {
+      char part[9];
+      snprintf(part, sizeof(part), "%08x", (unsigned)esp_random());
+      deviceKey += part;
+    }
+    prefs.putString("key", deviceKey);
+  }
+  prefs.end();
+}
+
+static void saveSettings()
+{
+  Preferences prefs;
+  prefs.begin("cfg", false);
+  prefs.putString("ssid", cfg.ssid);
+  prefs.putString("pass", cfg.pass);
+  prefs.putString("atok", cfg.alertsToken);
+  prefs.putString("auid", cfg.alertsUid);
+  prefs.putString("lat", cfg.lat);
+  prefs.putString("lon", cfg.lon);
+  prefs.putString("tz", cfg.tz);
+  prefs.putInt("bri", cfg.brightness);
+  prefs.putBool("night", cfg.night);
+  prefs.putInt("nfrom", cfg.nightFrom);
+  prefs.putInt("nto", cfg.nightTo);
+  prefs.putInt("nbri", cfg.nightBrightness);
+  prefs.putInt("rot", cfg.rotate);
+  prefs.end();
+}
+
+// Values end up in URLs and HTTP headers, so each is limited to the characters it needs.
+static bool madeOf(const String &value, size_t maxLength, bool (*allowed)(char))
+{
+  if (!value.length() || value.length() > maxLength)
+    return false;
+  for (size_t i = 0; i < value.length(); i++)
+    if (!allowed(value[i]))
+      return false;
+  return true;
+}
+
+static bool isDigitChar(char c) { return c >= '0' && c <= '9'; }
+static bool isCoordinateChar(char c) { return isDigitChar(c) || c == '.' || c == '-'; }
+static bool isTokenChar(char c) { return isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.'; }
+static bool isPrintableChar(char c) { return c > ' ' && c < 127; }
+
+static bool numberIn(const String &value, int low, int high, int &out)
+{
+  if (!madeOf(value, 5, isDigitChar))
+    return false;
+  int number = value.toInt();
+  if (number < low || number > high)
+    return false;
+  out = number;
+  return true;
+}
+
+// Applies "key=value" lines written by the phone, one setting per line. Keys that are absent keep
+// their value; an invalid value is ignored. Takes effect at once, without a restart.
+static void applyConfig(const String &text)
+{
+  Settings next = cfg;
+  int start = 0;
+  while (start < (int)text.length())
+  {
+    int end = text.indexOf('\n', start);
+    if (end < 0)
+      end = text.length();
+    int eq = text.indexOf('=', start);
+    if (eq > start && eq < end)
+    {
+      String key = text.substring(start, eq);
+      String value = text.substring(eq + 1, end);
+      if (key == "ssid" && value.length() <= 32)
+        next.ssid = value;
+      else if (key == "pass" && value.length() <= 63)
+        next.pass = value;
+      else if (key == "atok" && (!value.length() || madeOf(value, 96, isTokenChar)))
+        next.alertsToken = value;
+      else if (key == "auid" && madeOf(value, 4, isDigitChar))
+        next.alertsUid = value;
+      else if (key == "lat" && madeOf(value, 10, isCoordinateChar))
+        next.lat = value;
+      else if (key == "lon" && madeOf(value, 10, isCoordinateChar))
+        next.lon = value;
+      else if (key == "tz" && madeOf(value, 48, isPrintableChar))
+        next.tz = value;
+      else if (key == "bri")
+        numberIn(value, 5, 100, next.brightness);
+      else if (key == "nbri")
+        numberIn(value, 5, 100, next.nightBrightness);
+      else if (key == "nfrom")
+        numberIn(value, 0, 1439, next.nightFrom);
+      else if (key == "nto")
+        numberIn(value, 0, 1439, next.nightTo);
+      else if (key == "rot")
+        numberIn(value, 0, 600, next.rotate);
+      else if (key == "night" && (value == "0" || value == "1"))
+        next.night = value == "1";
+    }
+    start = end + 1;
+  }
+  bool wifiChanged = next.ssid != cfg.ssid || next.pass != cfg.pass;
+  bool weatherChanged = next.lat != cfg.lat || next.lon != cfg.lon;
+  bool alertsChanged = next.alertsToken != cfg.alertsToken || next.alertsUid != cfg.alertsUid;
+  bool tzChanged = next.tz != cfg.tz;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  cfg = next;
+  xSemaphoreGive(lock);
+  saveSettings();
+  Serial.printf("Settings saved (wifi %d, weather %d, alerts %d, tz %d)\n", wifiChanged, weatherChanged, alertsChanged, tzChanged);
+  // Done by pollPending(): over Wi-Fi the phone must first get its reply through the old network.
+  if (wifiChanged)
+    pendingWifiChange = true;
+  if (weatherChanged)
+  {
+    weather.valid = false;
+    weatherOkMs = 0;
+    weatherTryMs = 0;
+    homeDirty = true;
+  }
+  if (alertsChanged)
+    alertFetched = kAlertUnknown;
+  if (tzChanged)
+  {
+    setenv("TZ", cfg.tz.c_str(), 1);
+    tzset();
+    clockState.sec = -1;
+  }
+}
+
+// ---------- phone protocol ----------
+//
+// The phone app talks to the device in "key=value" lines, over one of two transports:
+//
+// * Wi-Fi, the normal one: a small HTTP server on port 80. Every request must carry the device key
+//   in an X-Key header. GET /status, GET and POST /config, POST /command, GET /scan.
+// * Bluetooth, only for setup: opened with a long press of the button (or by itself when no
+//   network is saved), because that is the only way in before the device is on Wi-Fi - and where
+//   the phone learns the key. Bluetooth and Wi-Fi share the radio, which then has to duty-cycle and
+//   makes the backlight flicker, so Bluetooth is shut down again as soon as setup is over. One GATT
+//   service with config (read, write), command (write), status (read, notify: the notification is
+//   only a nudge to read the full value) and scan (read).
+//
+// config:  settings; reads never return the password or the token, only *_set flags.
+// command: "screen=N", "bri=N" (try a brightness without saving), "scan", "reboot", "exit" (leave
+//          Bluetooth setup), "update=<sha256>,<url>" (see runUpdate).
+// status:  live state. scan: Wi-Fi networks found by the last "scan": ssid \t rssi \t secured.
+
+static NimBLECharacteristic *bleConfig = nullptr;
+static NimBLECharacteristic *bleStatus = nullptr;
+static NimBLECharacteristic *bleScan = nullptr;
+static volatile bool bleConnected = false;
+// Written by the NimBLE task under `lock`, consumed by pollBle() on the main loop.
+static std::string blePendingConfig, blePendingCommand;
+static uint32_t configIdleMark = 0;
+static bool wifiScanning = false;
+static uint8_t scanSeq = 0;
+static String scanResult;
+// Work a command asks for that has to wait until its reply has gone out.
+static bool pendingReboot = false;
+static String pendingUpdateSha, pendingUpdateUrl;
+
+class BleServerEvents : public NimBLEServerCallbacks
+{
+  void onConnect(NimBLEServer *) override { bleConnected = true; }
+  void onDisconnect(NimBLEServer *) override { bleConnected = false; }
+};
+
+class BleWriteEvents : public NimBLECharacteristicCallbacks
+{
+public:
+  explicit BleWriteEvents(std::string &target) : target(target) {}
+
+private:
+  void onWrite(NimBLECharacteristic *characteristic) override
+  {
+    std::string value = characteristic->getValue();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    target += value + "\n";
+    xSemaphoreGive(lock);
+  }
+  std::string &target;
+};
+
+static BleServerEvents bleServerEvents;
+static BleWriteEvents bleConfigEvents(blePendingConfig);
+static BleWriteEvents bleCommandEvents(blePendingCommand);
+
+static void setBleValue(NimBLECharacteristic *characteristic, const String &text)
+{
+  characteristic->setValue((const uint8_t *)text.c_str(), text.length());
+}
+
+// `withKey` is for Bluetooth setup only: that is where a phone first gets the key.
+static String configText(bool withKey)
+{
+  String text = "ssid=" + cfg.ssid;
+  text += String("\npass_set=") + (cfg.pass.length() ? "1" : "0");
+  text += String("\natok_set=") + (cfg.alertsToken.length() ? "1" : "0");
+  text += "\nauid=" + cfg.alertsUid;
+  text += "\nlat=" + cfg.lat;
+  text += "\nlon=" + cfg.lon;
+  text += "\ntz=" + cfg.tz;
+  text += "\nbri=" + String(cfg.brightness);
+  text += String("\nnight=") + (cfg.night ? "1" : "0");
+  text += "\nnfrom=" + String(cfg.nightFrom);
+  text += "\nnto=" + String(cfg.nightTo);
+  text += "\nnbri=" + String(cfg.nightBrightness);
+  text += "\nrot=" + String(cfg.rotate);
+  if (withKey)
+    text += "\nkey=" + deviceKey;
+  return text;
+}
+
+static String statusText()
+{
+  bool wifi = WiFi.status() == WL_CONNECTED;
+  String text = "fw=" FIRMWARE_VERSION;
+  text += String("\nname=") + deviceName;
+  text += String("\nwifi=") + (wifi ? "1" : "0");
+  if (wifi)
+  {
+    text += "\nip=" + WiFi.localIP().toString();
+    text += "\nrssi=" + String(WiFi.RSSI());
+  }
+  text += String("\ntime=") + (clockState.valid ? "1" : "0");
+  text += String("\nweather=") + (weather.valid ? "1" : "0");
+  if (weather.valid)
+    text += "\ntemp=" + String(weather.temp);
+  // -2: alerts are off (no token), -1: no answer yet, 0..3: see enum Alert.
+  text += "\nalert=" + String(cfg.alertsToken.length() ? (int)alert : -2);
+  text += String("\npc=") + (pcConnected() ? "1" : "0");
+  // 0 clock, 1 telemetry, 2 limits (enum Screen), and the brightness actually on screen.
+  text += "\nscreen=" + String((int)screen);
+  text += "\nbri=" + String(shownBrightness);
+  text += "\nheap=" + String(ESP.getMinFreeHeap());
+  text += String("\nscanning=") + (wifiScanning ? "1" : "0");
+  text += "\nscan=" + String(scanSeq);
+  return text;
+}
+
+static void startWifiScan()
+{
+  if (wifiScanning)
+    return;
+  // A station that keeps retrying a wrong network makes every scan fail; pause it for the scan.
+  if (WiFi.status() != WL_CONNECTED)
+    WiFi.disconnect();
+  WiFi.scanNetworks(true);
+  wifiScanning = true;
+}
+
+static void pollWifiScan()
+{
+  if (!wifiScanning)
+    return;
+  int count = WiFi.scanComplete();
+  if (count == WIFI_SCAN_RUNNING)
+    return;
+  // Strongest first (the scan is sorted by signal); the value has to fit a 512-byte attribute.
+  String text;
+  for (int i = 0; i < count; i++)
+  {
+    String ssid = WiFi.SSID(i);
+    if (!ssid.length() || (String("\n") + text).indexOf(String("\n") + ssid + "\t") >= 0)
+      continue;
+    String row = ssid + "\t" + WiFi.RSSI(i) + "\t" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "0" : "1") + "\n";
+    if (text.length() + row.length() > 500)
+      break;
+    text += row;
+  }
+  WiFi.scanDelete();
+  wifiScanning = false;
+  scanSeq++;
+  scanResult = text;
+  if (bleScan)
+    setBleValue(bleScan, text);
+  if (WiFi.status() != WL_CONNECTED && cfg.ssid.length())
+    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+}
+
+static void drawBluetoothIcon(int16_t y, uint16_t color)
+{
+  tft.drawWideLine(kC, y - 15, kC, y + 15, 2.5f, color, kBg);
+  tft.drawWideLine(kC, y - 15, kC + 9, y - 7, 2.5f, color, kBg);
+  tft.drawWideLine(kC + 9, y - 7, kC - 9, y + 7, 2.5f, color, kBg);
+  tft.drawWideLine(kC, y + 15, kC + 9, y + 7, 2.5f, color, kBg);
+  tft.drawWideLine(kC + 9, y + 7, kC - 9, y - 7, 2.5f, color, kBg);
+}
+
+static void drawConfigScreen()
+{
+  static int shownPhone = -1, shownWifi = -1;
+  int phone = bleConnected ? 1 : 0;
+  int wifi = WiFi.status() == WL_CONNECTED ? 1 : 0;
+  if (forceRedraw)
+  {
+    drawArcWrapped(119, 116, kC, 0, 360, kCyan, false);
+    drawBluetoothIcon(62, kCyan);
+    drawText("НАЛАШТУВАННЯ", kC, 104, kFontTitle, kWhite, 0);
+    drawText(deviceName, kC, 130, kFontSmall, kCyan, 0);
+    drawText("Кнопка - вихід", kC, 204, kFontSmall, kTick, 0);
+  }
+  if (forceRedraw || phone != shownPhone)
+  {
+    tft.fillRect(kC - 95, 146, 190, 20, kBg);
+    drawText(phone ? "Телефон підключено" : "Очікую телефон", kC, 156, kFontSmall, phone ? kGreen : kGrey, 0);
+    shownPhone = phone;
+  }
+  if (forceRedraw || wifi != shownWifi)
+  {
+    tft.fillRect(kC - 90, 168, 180, 20, kBg);
+    drawText(wifi ? "Wi-Fi підключено" : "Немає Wi-Fi", kC, 178, kFontSmall, wifi ? kGreen : kOrange, 0);
+    shownWifi = wifi;
+  }
+}
+
+// ---------- firmware update ----------
+
+static void drawUpdateProgress(int percent)
+{
+  static int shown = -1;
+  if (percent == shown)
+    return;
+  shown = percent;
+  drawGauge(119, 9, percent, kCyan);
+  drawNumber(String(percent) + "%", kC, 132, 4, kWhite, 90);
+}
+
+static void failUpdate(const char *reason)
+{
+  Serial.printf("Update failed: %s\n", reason);
+  Update.abort();
+  tft.fillScreen(kBg);
+  drawText("ОНОВЛЕННЯ", kC, 100, kFontTitle, kWhite, 0);
+  drawText("не вдалося", kC, 130, kFontSmall, kOrange, 0);
+  drawText(reason, kC, 152, kFontSmall, kGrey, 0);
+  delay(4000);
+  ESP.restart();
+}
+
+// Downloads a firmware image over Wi-Fi into the spare OTA slot and restarts into it. The phone
+// supplies the image's SHA-256, which it got from GitHub over a verified TLS connection; our own
+// TLS does not check certificates, so the hash is what makes the image trustworthy. Never returns:
+// both success and failure end in a restart.
+static void runUpdate(const String &sha, const String &url)
+{
+  Serial.printf("Updating from %s\n", url.c_str());
+  alertPaused = true;
+  for (int i = 0; i < 100 && alertBusy; i++)
+    delay(100);
+  if (configMode)
+    NimBLEDevice::deinit(true);
+  tft.fillScreen(kBg);
+  drawText("ОНОВЛЕННЯ", kC, 96, kFontTitle, kWhite, 0);
+  drawText("не вимикайте пристрій", kC, 170, kFontSmall, kGrey, 0);
+  drawUpdateProgress(0);
+  if (WiFi.status() != WL_CONNECTED)
+    failUpdate("немає Wi-Fi");
+
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setTimeout(15000);
+  if (!http.begin(client, url))
+    failUpdate("помилка адреси");
+  int status = http.GET();
+  int total = http.getSize();
+  if (status != 200 || total <= 0)
+  {
+    Serial.printf("HTTP %d, size %d\n", status, total);
+    failUpdate("файл недоступний");
+  }
+  if (!Update.begin(total))
+    failUpdate("замало місця");
+
+  static uint8_t buffer[2048];
+  mbedtls_sha256_context hash;
+  mbedtls_sha256_init(&hash);
+  mbedtls_sha256_starts_ret(&hash, 0);
+  WiFiClient *stream = http.getStreamPtr();
+  int done = 0;
+  uint32_t lastDataMs = millis();
+  while (done < total)
+  {
+    size_t available = stream->available();
+    if (!available)
+    {
+      if (!http.connected() || millis() - lastDataMs > 15000)
+        failUpdate("зв'язок перервано");
+      delay(2);
+      continue;
+    }
+    int length = stream->readBytes(buffer, min(available, sizeof(buffer)));
+    if (length <= 0)
+      continue;
+    if (Update.write(buffer, length) != (size_t)length)
+      failUpdate("помилка запису");
+    mbedtls_sha256_update_ret(&hash, buffer, length);
+    done += length;
+    lastDataMs = millis();
+    drawUpdateProgress((int64_t)done * 100 / total);
+  }
+  http.end();
+
+  uint8_t digest[32];
+  mbedtls_sha256_finish_ret(&hash, digest);
+  mbedtls_sha256_free(&hash);
+  char hex[65];
+  for (int i = 0; i < 32; i++)
+    snprintf(hex + i * 2, 3, "%02x", digest[i]);
+  if (!sha.equalsIgnoreCase(hex))
+    failUpdate("файл пошкоджено");
+  if (!Update.end(true))
+    failUpdate("образ не прийнято");
+  Serial.println("Update written, restarting");
+  drawText("готово", kC, 170, kFontSmall, kGreen, 200);
+  delay(1500);
+  ESP.restart();
+}
+
+static bool isHexChar(char c) { return isxdigit((unsigned char)c); }
+
+static void stopConfigMode();
+
+// "key=value" or a bare word. Anything slow or final is only noted here and done by pollPending(),
+// after the reply to the phone has been sent.
+static void runCommand(const String &text)
+{
+  int eq = text.indexOf('=');
+  String name = eq < 0 ? text : text.substring(0, eq);
+  int number = eq < 0 ? 0 : text.substring(eq + 1).toInt();
+  if (name == "update")
+  {
+    // update=<sha256 hex>,<url>
+    String sha = text.substring(eq + 1, eq + 65);
+    String url = text.substring(eq + 66);
+    if (text[eq + 65] == ',' && sha.length() == 64 && madeOf(sha, 64, isHexChar) && url.startsWith(UPDATE_URL_PREFIX) &&
+        madeOf(url, 300, isPrintableChar))
+    {
+      pendingUpdateSha = sha;
+      pendingUpdateUrl = url;
+    }
+    else
+    {
+      Serial.println("Update command rejected");
+    }
+  }
+  else if (name == "scan")
+  {
+    startWifiScan();
+  }
+  else if (name == "reboot")
+  {
+    pendingReboot = true;
+  }
+  else if (name == "exit")
+  {
+    stopConfigMode();
+  }
+  else if (name == "bri")
+  {
+    // A preview while the slider moves: applied but not stored; a config write makes it permanent.
+    cfg.brightness = constrain(number, 5, 100);
+  }
+  else if (name == "screen" && !booting && messageUntilMs == 0)
+  {
+    // The PC screens have nothing to show while the PC is away.
+    if (number == kHome)
+      showScreen(kHome);
+    else if ((number == kPc || number == kLimits) && pcConnected())
+      showScreen((Screen)number);
+  }
+}
+
+static void runCommands(const String &lines)
+{
+  int start = 0;
+  while (start < (int)lines.length())
+  {
+    int end = lines.indexOf('\n', start);
+    if (end < 0)
+      end = lines.length();
+    String command = lines.substring(start, end);
+    command.trim();
+    if (command.length())
+      runCommand(command);
+    start = end + 1;
+  }
+}
+
+static void pollPending()
+{  if (pendingWifiChange)
+  {
+    pendingWifiChange = false;
+    delay(200);
+    WiFi.disconnect();
+    if (cfg.ssid.length())
+      WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  }
+
+  if (pendingReboot)
+  {
+    delay(300);
+    ESP.restart();
+  }
+  if (pendingUpdateUrl.length())
+  {
+    delay(300);
+    runUpdate(pendingUpdateSha, pendingUpdateUrl);
+  }
+}
+
+// ---------- Bluetooth setup ----------
+
+static void startConfigMode()
+{
+  if (configMode)
+    return;
+  // The radio is shared: the Wi-Fi driver aborts unless modem sleep is on while Bluetooth is.
+  WiFi.setSleep(true);
+  NimBLEDevice::init(deviceName);
+  NimBLEDevice::setMTU(247);
+  NimBLEServer *server = NimBLEDevice::createServer();
+  server->setCallbacks(&bleServerEvents, false);
+  NimBLEService *service = server->createService(kBleService);
+  bleConfig = service->createCharacteristic(kBleConfig, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
+  bleConfig->setCallbacks(&bleConfigEvents);
+  service->createCharacteristic(kBleCommand, NIMBLE_PROPERTY::WRITE)->setCallbacks(&bleCommandEvents);
+  bleStatus = service->createCharacteristic(kBleStatus, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
+  bleScan = service->createCharacteristic(kBleScan, NIMBLE_PROPERTY::READ);
+  setBleValue(bleConfig, configText(true));
+  setBleValue(bleStatus, statusText());
+  service->start();
+  NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+  advertising->addServiceUUID(kBleService);
+  advertising->setScanResponse(true);
+  advertising->start();
+  Serial.printf("Bluetooth setup started as %s\n", deviceName);
+  configMode = true;
+  configIdleMark = millis() | 1;
+  messageUntilMs = 0;
+  forceRedraw = true;
+  render();
+}
+
+static void stopConfigMode()
+{
+  if (!configMode)
+    return;
+  NimBLEDevice::deinit(true);
+  bleConfig = bleStatus = bleScan = nullptr;
+  bleConnected = false;
+  configMode = false;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  blePendingConfig.clear();
+  blePendingCommand.clear();
+  xSemaphoreGive(lock);
+  WiFi.setSleep(false);
+  Serial.println("Bluetooth setup stopped");
+  if (messageUntilMs == 0)
+    showScreen(pcConnected() ? kPc : kHome);
+}
+
+static void pollBle()
+{
+  static uint32_t statusMs = 0;
+  static String shownStatus;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  std::string config, commands;
+  config.swap(blePendingConfig);
+  commands.swap(blePendingCommand);
+  xSemaphoreGive(lock);
+  if (!config.empty())
+  {
+    applyConfig(String(config.c_str()));
+    // Also replaces the value the phone just wrote, so the password cannot be read back.
+    setBleValue(bleConfig, configText(true));
+  }
+  if (!commands.empty())
+    runCommands(String(commands.c_str()));
+  if (!configMode)
+    return;
+  if (millis() - statusMs >= 1000 || !commands.empty())
+  {
+    statusMs = millis();
+    String text = statusText();
+    if (text != shownStatus)
+    {
+      setBleValue(bleStatus, text);
+      if (bleConnected)
+        bleStatus->notify();
+      shownStatus = text;
+    }
+    if (messageUntilMs == 0)
+      render();
+  }
+  if (bleConnected)
+    configIdleMark = millis() | 1;
+  else if (cfg.ssid.length() && since(configIdleMark) > kConfigIdleMs)
+    stopConfigMode();
+}
+
+// ---------- Wi-Fi control ----------
+
+static WebServer web(80);
+
+static bool authorized()
+{
+  if (web.header("X-Key") == deviceKey)
+    return true;
+  web.send(403, "text/plain", "forbidden");
+  return false;
+}
+
+static void sendText(const String &text) { web.send(200, "text/plain; charset=utf-8", text); }
+
+static void startWeb()
+{
+  static const char *kHeaders[] = {"X-Key"};
+  web.collectHeaders(kHeaders, 1);
+  web.on("/status", HTTP_GET, []() {
+    if (authorized())
+      sendText(statusText());
+  });
+  web.on("/config", HTTP_GET, []() {
+    if (authorized())
+      sendText(configText(false));
+  });
+  web.on("/config", HTTP_POST, []() {
+    if (!authorized())
+      return;
+    applyConfig(web.arg("plain"));
+    sendText(configText(false));
+  });
+  web.on("/command", HTTP_POST, []() {
+    if (!authorized())
+      return;
+    runCommands(web.arg("plain"));
+    sendText(statusText());
+  });
+  web.on("/scan", HTTP_GET, []() {
+    if (authorized())
+      sendText(scanResult);
+  });
+  web.begin();
+}
+
+// ---------- display behaviour ----------
+
+static int targetBrightness()
+{
+  struct tm t;
+  time_t now = time(nullptr);
+  localtime_r(&now, &t);
+  if (cfg.night && t.tm_year >= 2024 - 1900 && cfg.nightFrom != cfg.nightTo)
+  {
+    int minute = t.tm_hour * 60 + t.tm_min;
+    // The night usually spans midnight, e.g. 23:00 to 07:00.
+    bool inside = cfg.nightFrom < cfg.nightTo ? (minute >= cfg.nightFrom && minute < cfg.nightTo)
+                                              : (minute >= cfg.nightFrom || minute < cfg.nightTo);
+    if (inside)
+      return cfg.nightBrightness;
+  }
+  return cfg.brightness;
+}
+
+// Follows the brightness setting and the night schedule; a change repaints the whole screen.
+static void pollBrightness()
+{
+  int target = constrain(targetBrightness(), 5, 100);
+  if (target == shownBrightness)
+    return;
+  setPalette(target);
+  if (!booting && messageUntilMs == 0)
+  {
+    forceRedraw = true;
+    render();
+  }
+}
+
+// With the PC online, optionally alternates between telemetry and limits.
+static void pollRotate()
+{
+  if (cfg.rotate <= 0 || screen == kHome || messageUntilMs != 0 || !pcConnected())
+    return;
+  if (since(screenSinceMs) >= (uint32_t)cfg.rotate * 1000)
+    showScreen(screen == kPc ? kLimits : kPc);
 }
 
 // ---------- inputs ----------
@@ -877,6 +1693,14 @@ static void pollWifi()
   buffer[length] = 0;
   String text(buffer);
   text.trim();
+  // The phone app looking for the device after its address changed; not PC data.
+  if (text == "pcmon?")
+  {
+    udp.beginPacket(udp.remoteIP(), udp.remotePort());
+    udp.print(String("pcmon=") + deviceName);
+    udp.endPacket();
+    return;
+  }
   handleLine(text);
 }
 
@@ -905,15 +1729,36 @@ static void pollClock()
 
 static void pollButton()
 {
-  static bool wasPressed = false;
+  static bool wasPressed = false, longFired = false;
   static uint32_t changedMs = 0;
   bool pressed = digitalRead(kButtonPin) == LOW;
   digitalWrite(kLedPin, pressed ? HIGH : LOW);
+  // Holding the button opens Bluetooth setup from any screen.
+  if (pressed && wasPressed && !longFired && millis() - changedMs >= kLongPressMs)
+  {
+    longFired = true;
+    booting = false;
+    startConfigMode();
+    return;
+  }
   if (pressed == wasPressed || millis() - changedMs < 40)
     return;
   wasPressed = pressed;
   changedMs = millis();
-  if (!pressed || messageUntilMs != 0)
+  if (pressed)
+  {
+    longFired = false;
+    return;
+  }
+  // A short press acts on release, so that it can be told apart from a long one.
+  if (longFired)
+    return;
+  if (configMode)
+  {
+    stopConfigMode();
+    return;
+  }
+  if (messageUntilMs != 0)
     return;
   if (booting)
   {
@@ -997,19 +1842,37 @@ void setup()
   tft.init();
   tft.setRotation(0);
   tft.fillScreen(kBg);
+  lock = xSemaphoreCreateMutex();
+  loadSettings();
+  setPalette(cfg.brightness);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(deviceName, sizeof(deviceName), "PC-Monitor-%02X%02X", mac[4], mac[5]);
+  if (cfg.ssid.length())
+    WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+  // Modem sleep makes the radio pulse the 3.3 V rail, which shows as backlight flicker.
   WiFi.setSleep(false);
-  configTzTime(kTimezone, "pool.ntp.org", "time.google.com");
-#ifdef ALERTS_TOKEN
+  startWeb();
+  configTzTime(cfg.tz.c_str(), "pool.ntp.org", "time.google.com");
   xTaskCreatePinnedToCore(alertTask, "alerts", 12288, nullptr, 1, nullptr, 0);
-#endif
+  // Nothing to connect to yet: go straight to Bluetooth setup.
+  if (!cfg.ssid.length())
+  {
+    booting = false;
+    startConfigMode();
+  }
 }
 
 void loop()
 {
   pollButton();
+  if (configMode)
+    pollBle();
+  web.handleClient();
+  pollWifiScan();
+  pollPending();
   if (booting)
   {
     pollBoot();
@@ -1021,6 +1884,8 @@ void loop()
   pollClock();
   pollWeather();
   pollAlerts();
+  pollBrightness();
+  pollRotate();
   if (screen == kHome && homeDirty)
     render();
 }

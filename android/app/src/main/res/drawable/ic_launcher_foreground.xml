@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Two gauge rings open at the bottom, like the telemetry screen of the device. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M38.44,69.56 A22,22 0 1 1 69.56,69.56"
+        android:strokeColor="#3BBEFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="6" />
+    <path
+        android:pathData="M45.51,62.49 A12,12 0 1 1 62.49,62.49"
+        android:strokeColor="#3DD27C"
+        android:strokeLineCap="round"
+        android:strokeWidth="6" />
+</vector>
