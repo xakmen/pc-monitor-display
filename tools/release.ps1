@@ -8,7 +8,9 @@
 
 param([switch]$NoPublish)
 
-$ErrorActionPreference = "Stop"
+# Not "Stop": compilers write warnings to stderr, which Windows PowerShell would then treat as a
+# failure. Every step is checked by its exit code instead.
+$ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content "$root\VERSION" -Raw).Trim()
 $dist = "$root\dist"
