@@ -881,6 +881,8 @@ static String storedString(Preferences &prefs, const char *key, const char *fall
   return prefs.isKey(key) ? prefs.getString(key, fallback) : String(fallback);
 }
 
+static void saveSettings();
+
 static void loadSettings()
 {
   Preferences prefs;
@@ -901,6 +903,9 @@ static void loadSettings()
     cfg.nightBrightness = prefs.getInt("nbri", cfg.nightBrightness);
     cfg.rotate = prefs.getInt("rot", cfg.rotate);
   }
+  // First run of a build that carries wifi_config.h: copy its values into NVS, so that a later
+  // firmware built without that file (every published release) still finds the network.
+  bool firstRun = !prefs.isKey("ssid") && cfg.ssid.length();
   // The key is made once and then never changes, so a phone that has it keeps working.
   deviceKey = storedString(prefs, "key", "");
   if (deviceKey.length() != 32)
@@ -915,6 +920,15 @@ static void loadSettings()
     prefs.putString("key", deviceKey);
   }
   prefs.end();
+  if (firstRun)
+  {
+    saveSettings();
+    Serial.println("Default settings stored in NVS");
+  }
+  else
+  {
+    Serial.println(cfg.ssid.length() ? "Settings loaded from NVS" : "No network configured");
+  }
 }
 
 static void saveSettings()
