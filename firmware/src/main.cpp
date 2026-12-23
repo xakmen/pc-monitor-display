@@ -14,8 +14,9 @@
 #include "fonts_limits.h"
 #include "fonts_uk.h"
 
-// wifi_config.h only provides factory defaults; settings saved over Bluetooth take precedence.
-#if __has_include("wifi_config.h")
+// wifi_config.h only provides factory defaults; settings saved from the app take precedence.
+// Published builds (RELEASE_BUILD) leave it out, so the owner's password never ships in a binary.
+#if __has_include("wifi_config.h") && !defined(RELEASE_BUILD)
 #include "wifi_config.h"
 #endif
 #ifndef WIFI_SSID
